@@ -77,6 +77,6 @@ def clean(observatory,mindays=60,maxdays=90) :
 if __name__ == "__main__" :
 
     print('apo')
-    clean('apo',mindays=180)
+    clean('apo',mindays=30,maxdays=180)
     print('lco')
     clean('lco',mindays=25)
