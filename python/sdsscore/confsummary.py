@@ -59,14 +59,14 @@ SKIP_DIRECTORIES: list[str] = [
     "apo/summary_files/018XXX",
     "apo/summary_files/019XXX",
     "apo/summary_files/020XXX",
-    "lco/summary_files/10000XXX"
-    "lco/summary_files/10001XXX"
-    "lco/summary_files/10002XXX"
-    "lco/summary_files/10003XXX"
-    "lco/summary_files/10004XXX"
-    "lco/summary_files/10005XXX"
-    "lco/summary_files/10006XXX"
-    "lco/summary_files/10007XXX"
+    "lco/summary_files/10000XXX",
+    "lco/summary_files/10001XXX",
+    "lco/summary_files/10002XXX",
+    "lco/summary_files/10003XXX",
+    "lco/summary_files/10004XXX",
+    "lco/summary_files/10005XXX",
+    "lco/summary_files/10006XXX",
+    "lco/summary_files/10007XXX",
     "lco/summary_files/10008XXX",
     "lco/summary_files/10009XXX",
     "lco/summary_files/10010XXX",
@@ -159,6 +159,69 @@ def get_new_files():
     return new_files
 
 
+def get_jaeger_parquet_data(
+    path: pathlib.Path,
+    header: dict,
+    df: polars.DataFrame,
+    skies: polars.DataFrame,
+) -> polars.DataFrame | None:
+    """Returns the ``confSummaryS`` data using the Parquet file written by ``jaeger``.
+
+    Uses the Parquet version of the ``confSummary`` file so that the data have the same
+    schema, and nulls for missing values, as the files written by ``jaeger``.
+
+    Parameters
+    ----------
+    path
+        The path to the Yanny ``confSummary`` file.
+    header
+        The header of the Yanny file.
+    df
+        The fibermap from the Yanny file.
+    skies
+        The fibres that have been assigned a sky, with columns ``positionerId``,
+        ``fiberType``, ``firstcarton``, ``program``, and ``category``.
+
+    Returns
+    -------
+    data
+        The data frame for the ``confSummaryS`` Parquet file, or `None` if the
+        ``confSummary`` Parquet file does not exist or cannot be used.
+
+    """
+
+    parquet_path = path.with_suffix(".parquet")
+    if not parquet_path.exists():
+        return None
+
+    keys = ["positionerId", "fiberType"]
+    check_columns = [*keys, "assigned", "on_target"]
+
+    try:
+        data = polars.read_parquet(parquet_path)
+
+        if "flavour" not in data.columns:
+            raise ValueError("the file does not have a flavour column")
+
+        # Check that the file matches the Yanny file, in case it is out of date.
+        if (data["configuration_id"] != header["configuration_id"]).any():
+            raise ValueError("the configuration_id does not match the Yanny file")
+
+        if data.select(check_columns).sort(keys).rows() != (
+            df.select(check_columns).sort(keys).rows()
+        ):
+            raise ValueError("the fibres do not match the Yanny file")
+
+        flavour = path.name.split("-")[0].removeprefix("confSummary") + "S"
+
+        return data.update(skies, on=keys, how="left").with_columns(
+            flavour=polars.lit(flavour)
+        )
+    except Exception as ee:
+        log.warning(f"Not using {parquet_path.name} to create the Parquet file: {ee}")
+        return None
+
+
 def process_file(
     path: pathlib.Path | str,
     database_uri: str = DATABASE_URI,
@@ -213,7 +276,7 @@ def process_file(
             mask = numpy.zeros(coords.shape[0], dtype=bool)
     else:
         log.warning(f"No unassigned APOGEE fibers in {path.name}.")
-        mask = numpy.array([])
+        mask = numpy.array([], dtype=bool)
 
     # Limit unassigned to the columns we care about and replace the program
     # and category columns for valid skies.
@@ -230,6 +293,9 @@ def process_file(
         program=polars.Series(numpy.where(mask, "ops_sky", unassigned["program"])),
         category=polars.Series(numpy.where(mask, "sky_apogee", unassigned["category"])),
     )
+
+    # Fibres to which we have assigned a sky.
+    skies = unassigned.filter(polars.Series(numpy.asarray(mask, dtype=bool)))
 
     # Join back to the full fibermap df.
     df = df.join(unassigned, on=["positionerId", "fiberType"], how="left")
@@ -263,8 +329,12 @@ def process_file(
         )
 
         if create_parquet:
-            header_columns = {kk: polars.lit(vv) for kk, vv in header.items()}
-            df.with_columns(**header_columns).write_parquet(tmp_parquet_file)
+            df_parquet = get_jaeger_parquet_data(path, header, df, skies)
+            if df_parquet is None:
+                header_columns = {kk: polars.lit(vv) for kk, vv in header.items()}
+                df_parquet = df.with_columns(**header_columns)
+
+            df_parquet.write_parquet(tmp_parquet_file)
             os.replace(tmp_parquet_file, parquet_file)
 
         os.replace(tmp_pathS, pathS)
