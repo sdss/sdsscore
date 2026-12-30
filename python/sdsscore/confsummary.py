@@ -13,6 +13,7 @@ import multiprocessing
 import os
 import pathlib
 import re
+import tempfile
 from functools import partial
 
 from typing import TYPE_CHECKING
@@ -164,7 +165,13 @@ def process_file(
     overwrite: bool = False,
     create_parquet: bool = True,
 ):
-    """Processes a ``confSummary`` to create the corresponding ``confSummaryS`` file."""
+    """Processes a ``confSummary`` to create the corresponding ``confSummaryS`` file.
+
+    If the ``confSummaryS`` file is a link to ``path``, ``jaeger`` already assigned the
+    skies when it wrote the summary file. In that case the file is not processed, even
+    if ``overwrite=True``.
+
+    """
 
     path = pathlib.Path(path)
     pathS = get_confSummaryS_file(path)
@@ -172,7 +179,9 @@ def process_file(
     if pathS.exists() and not overwrite:
         raise ValueError(f"{pathS!s} already exists. Use overwrite=True.")
 
-    pathS.unlink(missing_ok=True)
+    if pathS.is_symlink() and pathS.resolve() == path.resolve():
+        log.info(f"{pathS.name} is a link to {path.name}. Skipping it.")
+        return
 
     log.debug(f"Processing file {path.name} ...")
 
@@ -235,19 +244,30 @@ def process_file(
     fibermap = Table.from_pandas(df.to_pandas())
     fibermap["mag"] = fibermap["mag"].astype(numpy.dtype(("f4", 5)))  # type: ignore
 
-    write_ndarray_to_yanny(
-        str(pathS),
-        [fibermap.filled()],
-        structnames=["FIBERMAP"],
-        hdr=header,
-        enums={"fiberType": ("FIBERTYPE", ("BOSS", "APOGEE", "METROLOGY", "NONE"))},
-    )
+    # Write to a temporary directory and then move the files. This keeps any existing
+    # files if something fails and, if the destination is a link, replaces the link
+    # instead of overwriting the file it points to. The temporary files must have the
+    # final name because the Yanny file includes it in its first line.
+    parquet_file = pathS.with_suffix(".parquet")
 
-    if create_parquet:
-        parquet_file = pathS.with_suffix(".parquet")
+    with tempfile.TemporaryDirectory(dir=pathS.parent, prefix=".tmp-") as tmp_dir:
+        tmp_pathS = pathlib.Path(tmp_dir) / pathS.name
+        tmp_parquet_file = pathlib.Path(tmp_dir) / parquet_file.name
 
-        df_full = df.with_columns(**{kk: polars.lit(vv) for kk, vv in header.items()})
-        df_full.write_parquet(parquet_file)
+        write_ndarray_to_yanny(
+            str(tmp_pathS),
+            [fibermap.filled()],
+            structnames=["FIBERMAP"],
+            hdr=header,
+            enums={"fiberType": ("FIBERTYPE", ("BOSS", "APOGEE", "METROLOGY", "NONE"))},
+        )
+
+        if create_parquet:
+            header_columns = {kk: polars.lit(vv) for kk, vv in header.items()}
+            df.with_columns(**header_columns).write_parquet(tmp_parquet_file)
+            os.replace(tmp_parquet_file, parquet_file)
+
+        os.replace(tmp_pathS, pathS)
 
 
 def _process_file_wrapper(path: pathlib.Path, **kwargs):
